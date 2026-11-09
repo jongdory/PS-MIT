@@ -43,18 +43,13 @@ class PosteriorSampling(ConditioningMethod):
         super().__init__(operator, noiser)
         self.scale = kwargs.get('scale', 1) # based on step size 0.001 -> if step size is 0.1, scale should be 30
 
-    def grad_and_value(self, x_1_hat, measurement, **kwargs):
-        with torch.set_grad_enabled(True):
-            x_1_hat_clone = x_1_hat.clone().requires_grad_()
-            difference = measurement - self.operator.forward(x_1_hat_clone, **kwargs)
-            norm = torch.linalg.norm(difference)
-            norm_grad = torch.autograd.grad(outputs=norm, inputs=x_1_hat_clone)[0]
-        return norm_grad
-
     def conditioning(self, x_t, x_1_hat, measurement, **kwargs):
-        norm_grad = self.grad_and_value(x_1_hat=x_1_hat, measurement=measurement)
+        with torch.enable_grad():
+            difference = measurement - self.operator.A(x_1_hat)
+            norm = torch.linalg.norm(difference)
+            norm_grad = torch.autograd.grad(outputs=norm, inputs=x_t)[0]
 
-        x_1_hat_cond = x_1_hat - norm_grad * self.scale
+        x_1_hat_cond = x_1_hat.detach() - norm_grad * self.scale
         return x_1_hat_cond
 
 @register_conditioning_method('ddnm')
@@ -119,7 +114,7 @@ class FlowDPS(ConditioningMethod):
     def __init__(self, operator, noiser, **kwargs):
         super().__init__(operator, noiser, **kwargs)
         self.gd_steps = kwargs.get('gd_steps', 3)
-        self.step_size = kwargs.get('step_size', 30.0)
+        self.step_size = kwargs.get('step_size', 1.0)
 
     def conditioning(self, x_t, v, measurement, t, dt, **kwargs):
         effective_step_size = self.step_size * dt 
@@ -141,7 +136,7 @@ class FlowDPS(ConditioningMethod):
 class FlowChef(ConditioningMethod):
     def __init__(self, operator, noiser, **kwargs):
         super().__init__(operator, noiser, **kwargs)
-        self.step_size = kwargs.get('step_size', 30.0)
+        self.step_size = kwargs.get('step_size', 1.0)
 
     def conditioning(self, x_t, v, measurement, t, dt, **kwargs):
         with torch.set_grad_enabled(True):
@@ -159,13 +154,12 @@ class FlowChef(ConditioningMethod):
 class PSLD(ConditioningMethod):
     def __init__(self, operator, noiser, **kwargs):
         super().__init__(operator, noiser, **kwargs)
-        self.step_size = kwargs.get('step_size', 50.0)
+        self.step_size = kwargs.get('step_size', 0.5)
         self.x1_residue_weight = kwargs.get('x1_residue_weight', 0.1)
 
     def conditioning(self, x_t, v, measurement, t, dt, **kwargs):
         with torch.set_grad_enabled(True):
-            x_t_grad = x_t.detach().clone().requires_grad_(True)
-            x1_pred = x_t_grad + (1 - t) * v
+            x1_pred = x_t + (1 - t) * v
             
             y_pred = self.operator.A(x1_pred)
             y_residue = torch.linalg.norm(y_pred - measurement)
@@ -177,10 +171,10 @@ class PSLD(ConditioningMethod):
             x1_residue = torch.linalg.norm(x1_pred - proj)
             
             residue = y_residue + self.x1_residue_weight * x1_residue
-            grad = torch.autograd.grad(residue, x_t_grad)[0]
+            grad = torch.autograd.grad(residue, x_t)[0]
             
-            x1t_cond = x1_pred - (self.step_size / dt) * grad
-            return x1t_cond
+        x1t_cond = x1_pred.detach() - (self.step_size / dt) * grad
+        return x1t_cond
 
 class Noise(ABC):
     def __call__(self, data):
@@ -278,45 +272,45 @@ class ODESolverPS(Solver):
         """
 
         time_grid = time_grid.to(x_init.device)
+        jacobian_methods = ["dps", "psld", "flowchef"]
 
         def ode_func(t, x):
-            # Predict velocity field
-            v = self.velocity_model(x=x, t=t, **model_extras)
-
             denominator = torch.clamp(1.0 - t, min=1e-8)
 
-            x_1_hat = x + (1 - t) * v if t < 1.0 else x
-
-            # Sampling method (DPS, DDS, DDNM)
-            if self.method in ["dps", "dds", "ddnm",]:
-                x1_t_hat = self.posterior_sampling.conditioning(
-                        x_t=x,
-                        measurement=measurement,
-                        x_prev=x,
-                        x_1_hat=x_1_hat
-                    )
-
-                # Update velocity field
+            if self.method in jacobian_methods:
+                with torch.enable_grad():
+                    x_in = x.detach().requires_grad_(True)
+                    v = self.velocity_model(x=x_in, t=t, enable_grad=True, **model_extras)
+                    if self.method == "dps":
+                        x_1_hat = x_in + (1 - t) * v
+                        x1_t_hat = self.posterior_sampling.conditioning(
+                            x_t=x_in, x_1_hat=x_1_hat, measurement=measurement
+                        )
+                    else:
+                        x1_t_hat = self.posterior_sampling.conditioning(
+                            x_t=x_in, v=v, measurement=measurement, t=t, dt=step_size
+                        )
                 v_cond = (x1_t_hat - x) / denominator
-                x = x.detach()
-            elif self.method in ["flowdps", "flowchef", "psld"]:
-                x1_t_hat = self.posterior_sampling.conditioning(
-                        x_t=x,
-                        v=v,
-                        measurement=measurement,
-                        t=t,
-                        dt=step_size
-                    )
-                v_cond = (x1_t_hat - x) / denominator
-                x = x.detach()
             else:
-                # No sampling method
-                v_cond = v
+                v = self.velocity_model(x=x, t=t, **model_extras)
+                x_1_hat = x + (1 - t) * v if t < 1.0 else x
+
+                if self.method in ["dds", "ddnm"]:
+                    x1_t_hat = self.posterior_sampling.conditioning(
+                        x_t=x, measurement=measurement, x_prev=x, x_1_hat=x_1_hat
+                    )
+                    v_cond = (x1_t_hat - x) / denominator
+                elif self.method == "flowdps":
+                    x1_t_hat = self.posterior_sampling.conditioning(
+                        x_t=x, v=v, measurement=measurement, t=t, dt=step_size
+                    )
+                    v_cond = (x1_t_hat - x) / denominator
+                else:
+                    v_cond = v
+            v_cond = v_cond.detach()
 
             # edit velocity field to match measurement
             v_measurement = measurement - x_init #/ denominator
-            # mask = self.operator.mask
-            # v_cond = v_cond * (1 - mask) + v_measurement * mask
             v_cond = v_cond.clone()
             for channel_idx in range(v_cond.shape[1]):
                 if channel_idx in self.operator.source_channels:

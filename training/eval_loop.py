@@ -26,7 +26,7 @@ class CFGScaledModel(ModelWrapper):
         self.nfe_counter = 0
 
     def forward(
-        self, x: torch.Tensor, t: torch.Tensor, cfg_scale: float = 0.0, **kwargs
+        self, x: torch.Tensor, t: torch.Tensor, cfg_scale: float = 0.0, enable_grad: bool = False, **kwargs
     ):
         
         assert (
@@ -38,13 +38,13 @@ class CFGScaledModel(ModelWrapper):
         extra = kwargs.get('extra', {})
 
         if cfg_scale != 0.0:
-            with torch.cuda.amp.autocast(), torch.no_grad():
+            with torch.cuda.amp.autocast(), torch.set_grad_enabled(enable_grad):
                 conditional = self.model(x, t, extra=extra)
                 condition_free = self.model(x, t, extra={})
             result = (1.0 + cfg_scale) * conditional - cfg_scale * condition_free
         else:
             # Model is fully conditional, no cfg weighting needed
-            with torch.cuda.amp.autocast(), torch.no_grad():
+            with torch.cuda.amp.autocast(), torch.set_grad_enabled(enable_grad):
                 result = self.model(x, t, extra=extra)
 
         self.nfe_counter += 1
